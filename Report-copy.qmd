@@ -1,0 +1,824 @@
+---
+title: "QML 2026 Data analysis report"
+author: "GROUP 14"
+date: last-modified
+format:
+  html: default
+  pdf: default
+---
+
+|                     |                   |
+|---------------------|-------------------|
+| Group Project title | Abstract Descriptions of Taste and Smell: A Bayesian Multilevel Reanalysis |
+| Group members       | B314362, B315439  |
+
+## Background
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(brms)
+library(bayesplot)
+library(posterior)
+library(ggdist)
+library(tidybayes)
+
+theme_set(theme_light())
+```
+
+This report presents a reanalysis of the data from Majid et al. (2018). The original study investigated whether there is a universal hierarchy of the senses in terms of linguistic codability, which is the degree of agreement among speakers in naming a stimulus. Traditionally, Western philosophy has assumed that some senses, such as sight and sound, are more important and easier to describe than others. However, previous cross-linguistic research has challenged this assumption, suggesting that sensory expression may vary across languages and cultures.
+
+To investigate this, Majid et al. (2018) collected 44,091 descriptions from 313 participants across 20 languages, including 17 spoken languages and 3 sign languages. They focused on six sensory domains: colour, shape, sound, touch, taste and smell. Participants were presented with sensory stimuli and asked to describe each stimulus in their native language. The taste task, for example, involved five basic tastes (sweet, salty, sour, bitter and umami), whereas the smell task used a standardised scratch-and-sniff test.
+
+In addition to codability, the original study examined the linguistic strategies used to describe sensory stimuli. Responses were classified into three categories: abstract descriptions (e.g. sweet or bitter), source-based descriptions (e.g. vanilla or banana), and evaluative descriptions (e.g. nice or horrible).
+
+### Research Questions/Hypotheses
+
+If the linguistic strategies used to describe sensory experiences differ across sensory domains, we should observe a difference in the probability of producing abstract descriptions between taste and smell. However, this difference may vary across individual participants. Based on this premise, we will address the following research questions and hypotheses:
+
+- RQ1: Does the probability of producing abstract descriptions differ between taste and smell at the population level? 
+- RQ2: To what extent do participants vary in their baseline tendency to produce abstract descriptions and in the effect of sensory domain?
+
+- H1: The probability of producing abstract descriptions is higher in the taste domain than in the smell domain.
+- H2: Participants vary in their baseline tendency to produce abstract descriptions in the taste domain, and the effect of sensory domain on the probability of producing abstract descriptions varies across participants.
+
+## Methods
+
+Since we are re-analysing pre-existing data, we focus on the statistical analysis (see the Background section for a summary of the participants, materials and procedure of the original study).
+
+To address our research questions, we will fit a Bayesian multilevel Bernoulli regression model with response type (abstract vs non-abstract descriptions) as the outcome and sensory domain (taste vs smell) as the predictor. Participant-level random intercepts and slopes will be included to account for the non-independence of observations from the same participant and individual variation in both baseline tendencies and sensory domain effects.
+
+The critical quantities we will use to address our research questions are:
+
+-The expected probability of producing abstract descriptions in each sensory domain at the population level.
+
+-The difference in expected probabilities between the taste and smell domains.
+
+-The extent of between-participant variation in baseline tendencies and sensory domain effects.
+
+-The participant-specific differences in expected probabilities between taste and smell.
+
+For each posterior draw, we will calculate the expected probabilities in both sensory domains with participant-level deviations set to zero and compute the probability difference (taste minus smell). We will summarise the posterior distributions using posterior means and 80% credible intervals (CrIs) to assess the magnitude, direction and uncertainty of the estimated effect. We will also examine the posterior distributions of group-level hyperparameters and participant-level deviations to assess the extent of individual variation. To further characterise individual variation, we will examine participant-specific probability differences by incorporating both population-level effects and participant-level deviations into the posterior predictions.
+
+### Open Research statement
+
+The Research Compendium of this study (including data and code) is available at \<https://github.com/chenxinhuang289-creator/qml-template\>. The Compendium is structured thus:
+
+- The `data` folder contains the data from Majid et al. (2018) and a `cache` folder which contains the cached output of the brms model we fit below.
+
+- The analysis file is `submission.qmd`. Running the code in this file will reproduce the data processing, statistical analysis and visualisations. The Bayesian model output is cached, so the model will not need to be fitted again unless the cache is missing or changes to the model require refitting.
+
+## Data
+
+### Read and process the data
+
+```{r}
+#| label: read-data
+#| message: false
+
+COP_raw <- read_csv("data/AllData_LoP.csv")
+COP_raw
+
+```
+
+The original dataset contains 44,091 response records from 313 participants across 20 languages. The following variables are relevant to our analysis:
+
+- `Response`: the response number for each participant and stimulus.
+- `Stimulus.code`: the unique stimulus identifier across sensory domains.
+- `consultant`: the unique participant identifier.
+- `SAE`: the original classification of the description as abstract (A), source-based (S), or evaluative (E).
+- `Language`: the language used by the participant.
+- `domain`: the sensory domain of the stimulus.
+
+It should be noted that we use `Stimulus.code` rather than `Stimulus.number`, as the latter is not unique across sensory domains. @tbl-data shows a preview of the original data.
+
+```{r}
+#| label: tbl-data
+#| tbl-cap: "Preview of the original response data."
+
+COP_raw |>
+  select(Response, domain, Language, consultant, Stimulus.code, SAE) |>
+  head(10) |>
+  knitr::kable()
+```
+
+We retain only the first response per participant and stimulus, matching the original response-type analysis. Then we check whether any combination of participant and stimulus occurs more than once and inspect the original SAE coding.
+
+```{r}
+#| label: first-response
+
+COP_first <- COP_raw |>
+  select(Response, domain, Language, consultant, Stimulus.code, SAE) |>
+  filter(Response == 1)
+
+COP_first |>
+  count(consultant, Stimulus.code) |>
+  filter(n > 1)
+
+```
+
+We first inspect the distribution of SAE classifications in the first responses, as shown in @tbl-sae.
+
+```{r}
+#| label: tbl-sae
+#| tbl-cap: "Distribution of SAE classifications in the first responses"
+
+COP_first |>
+  count(SAE, sort = TRUE) |>
+  knitr::kable()
+```
+
+As our reanalysis focuses on taste and smell, we only keep these two sensory domains. We also exclude responses coded as "no description" and those with missing SAE classifications, as they cannot be classified as either abstract or non-abstract descriptions.
+
+```{r}
+#| label: subset-data
+
+COP_subset <- COP_first |>
+  filter(
+    domain %in% c("taste", "smell"),
+    SAE %in% c("A", "S", "E")
+  )
+```
+
+We then check whether both sensory domains are represented in each language.
+
+```{r}
+#| label: tbl-language-coverage
+#| tbl-cap: "Number of valid first responses by language and sensory domain"
+
+COP_subset |>
+  count(Language, domain) |>
+  pivot_wider(
+    names_from = domain,
+    values_from = n,
+    values_fill = 0
+  ) |>
+  knitr::kable()
+```
+
+@tbl-language-coverage shows that Mian and Semai have no valid observations for taste. We therefore exclude these two languages to ensure that the comparison between taste and smell is based on the same set of 18 languages.
+
+```{r}
+#| label: exclude-languages
+
+COP_clean <- COP_subset |>
+  filter(!Language %in% c("Mian", "Semai"))
+```
+
+Since our analysis focuses on the probability of producing abstract descriptions, we recode the `SAE` variable into a binary outcome variable `abstract`, where abstract descriptions (A) are coded as 1 and non-abstract descriptions (source-based and evaluative descriptions) as 0. We also set "taste" as the reference level for domain to facilitate the comparison between the two sensory domains, and convert consultant into a factor for subsequent modelling. Finally, we check that the binary recoding is correct.
+
+```{r}
+#| label: recode-response
+
+COP_clean <- COP_clean |>
+  mutate(abstract = if_else(SAE == "A", 1, 0),
+         domain = factor(
+           domain,
+           levels = c("taste", "smell")
+         ),
+         consultant = as.factor(consultant)
+  )
+COP_clean
+
+table(COP_clean$SAE, COP_clean$abstract)
+```
+
+### Descriptive statistics
+
+Let's summarise the cleaned dataset by sensory domain first.
+
+@tbl-sample reports the number of observations, languages, participants and stimuli for taste and smell. The cleaned dataset contains 3,477 observations across 18 languages. Note that there are more observations for `smell` (2,400) than for `taste` (1,077), partly because the smell task involved more stimulus (12) than the taste task (5). However, both sensory domains are represented by the same 18 languages.
+
+```{r}
+#| label: tbl-sample
+#| tbl-cap: "Sample characteristics by sensory domain"
+
+COP_clean |>
+  group_by(domain) |>
+  summarise(
+    observations = n(),
+    languages = n_distinct(Language),
+    participants = n_distinct(consultant),
+    stimulus = n_distinct(Stimulus.code)
+  ) |>
+  knitr::kable()
+```
+
+Before focusing on the binary distinction between abstract and non-abstract descriptions, we examine the distribution of the three original types to provide context for the subsequent analysis.
+
+```{r}
+#| label: fig-description-types
+#| fig-cap: "Proportion of description types by sensory domain"
+
+COP_clean |>
+  ggplot(aes(domain, fill = SAE)) +
+  geom_bar (position = "fill") +
+  labs(
+    x = "Sensory Domain",
+    y = "Proportion",
+    fill = "Description Type") +
+  scale_fill_viridis_d(
+    option = "D",
+    labels = c("Abstract", "Evaluative", "Source-based")
+  )
+```
+
+@fig-description-types shows a proportional stacked bar chart of the three description types. The x-axis represents sensory domain, while the y-axis represents the proportion of responses. Purple, teal and yellow indicate abstract, evaluative and source-based descriptions, respectively. We can see that abstract descriptions account for the largest proportion of taste responses, whereas source-based descriptions are the most common for smell. Evaluative descriptions are the least common in both domains, but are relatively more frequent for smell than for taste.
+
+Now we move on to the distinction between abstract and non-abstract descriptions.
+
+```{r}
+#| label: tbl-abstract-proportion
+#| tbl-cap: "Number and proportion of abstract descriptions by sensory domain"
+
+COP_clean |>
+  group_by(domain) |>
+  summarise(
+    total = n(),
+    abstract_sum = sum(abstract),
+    non_abstract_sum = sum(abstract == 0),
+    proportion = mean(abstract)
+  )|>
+  knitr::kable(digits = 3)
+```
+
+@tbl-abstract-proportion presents the number and proportion of abstract descriptions in each sensory domain. The observed proportion of abstract descriptions is considerably higher for taste (76.7%) than for smell (21.5%), with a difference of approximately 55.2 percentage points. However, these overall proportions do not account for variation between individual participants.
+
+As individual participants contribute multiple observations and `consultant` uniquely identifies each participant, we calculate the proportion of abstract descriptions for each participant within each sensory domain to explore between-participant variation.
+
+```{r}
+#| label: participant-variation
+COP_participant <- COP_clean |>
+  group_by(Language, consultant, domain) |>
+  summarise(
+    proportion = mean(abstract),
+    .groups = "drop"
+  )
+```
+
+@fig-participant-variation shows a combined jitter and violin plot of participant-level proportions of abstract descriptions by taste and smell domain. Each grey dot represents one participant within that domain, while the white diamonds indicate the mean participant-level proportions. The width of each violin reflects the estimated density of the distribution. A small amount of vertical jitter is applied to reduce overplotting and improve visual clarity without altering the underlying data. The observed proportions range from 0 to 1 in both domains, with a clear concentration of observations at 0 for smell and at 1 for taste. Overall, abstract descriptions are less common for smell than for taste at the participant level.
+
+```{r}
+#| label: fig-participant-variation
+#| fig-cap: "Participant-level proportions of abstract descriptions by sensory domain, with diamonds indicating mean participant-level proportions"
+
+COP_participant |>
+  ggplot(aes(domain, proportion)) +
+  geom_jitter(
+    width = 0.2,
+    height = 0.015,
+    alpha = 0.3
+  ) +
+  geom_violin(
+    aes(fill = domain),
+    width = 0.4,
+    trim = TRUE,
+    alpha = 0.4
+  ) +
+  stat_summary(
+    fun = mean,
+    geom = "point",
+    shape = 23,
+    size = 3.5,
+    fill = "white",
+    colour = "black"
+  ) +
+  labs(
+    x = "Sensory Domain",
+    y = "Proportion of Abstract Descriptions",
+    fill = "Sensory Domain"
+  ) +
+  scale_fill_brewer(palette = "Dark2") +
+  theme_bw()
+```
+
+The participant-level proportions for taste are concentrated at a smaller number of discrete values than those for smell. This is largely attributable to the different numbers of stimuli in the two tasks (5 for taste and 12 for smell), which constrain the number of possible proportion values. Therefore, the greater diversity of observed proportions for smell does not necessarily indicate greater between-participant variation.
+
+Since these participant-level proportions are based on different numbers of observations, analysing the aggregated proportions alone would disregard differences in the amount of information contributed by each participant. Furthermore, aggregation does not eliminate potential dependencies between observations from the same participant or language. We therefore fit a multilevel Bernoulli regression model to the original observation-level data in the following part, incorporating participant-level effects to account for the hierarchical structure of the data.
+
+## Regression modelling
+
+### Analytical Roadmap
+
+We first explain the choice and specification of our multilevel model, clarifying at which level random effects are included and why. Following model fitting, we assess model fit through overall and domain-specific posterior predictive checks, and examine model convergence using $\hat{R}$, ESS and trace plots. We then examine the posterior distributions at both the population and participant levels. We first investigate the population-level effect of sensory domain and estimate the probability of producing abstract descriptions in each domain, with participant-level deviations set to zero. We then examine between-participant variation in both baseline tendencies to produce abstract descriptions and the effect of sensory domain. Finally, we incorporate participant-level effects into the predictions to examine how individual variation manifests on the probability scale.
+
+### Model specification and justification
+
+We first check whether most participants contributed observations in both sensory domains (taste and smell). If so, sensory domain can be treated primarily as a within-participant predictor, allowing us to estimate the effect of sensory domain through comparisons within individual participants.
+
+```{r}
+#| label: participant-domain-coverage
+
+COP_clean |>
+  distinct(consultant, domain) |>
+  group_by(consultant) |>
+  summarise(
+    n_domains = n_distinct(domain),
+    .groups = "drop"
+  ) |>
+  count(n_domains)
+```
+
+Then we visualise within-participant differences by connecting each participant's observed proportions of abstract descriptions across the two sensory domains as shown in @fig-participant-variation-line. The lines connecting the observed proportions in the taste and smell domains represent within-participant differences. The great variation in the starting points of these lines suggests that participants differ in their baseline tendency to produce abstract descriptions in the taste domain. Moreover, although most lines show a downward trend, their slopes vary considerably in both magnitude and direction. Some participants show a smaller decrease, while others show no difference or even an increase. This suggests that the effect of sensory domain may vary across participants. Together, it implies potential between-participant variation in baseline tendencies and sensory domain effects.
+
+These patterns motivate the inclusion of both participant-level random intercepts and random slopes for sensory domain. However, as the observed proportions are also subject to sampling variability, the extent of underlying participant-level variation needs to be estimated through multilevel modelling.
+
+```{r}
+#| label: fig-participant-variation-line
+#| fig-cap: "Participant-level proportions of abstract descriptions by sensory domain."
+
+COP_participant |>
+  ggplot(aes(domain, proportion)) +
+  geom_line(
+    aes(group = consultant),
+    alpha = 0.12,
+    colour = "grey50"
+  ) +
+  geom_jitter(
+    width = 0.2,
+    height = 0,
+    alpha = 0.23
+  ) +
+  stat_summary(
+    fun.data = "mean_cl_boot",
+    aes(colour = domain)
+  ) +
+  labs(
+    x = "Sensory domain",
+    y = "Proportion of abstract descriptions"
+  ) +
+  theme(legend.position = "none")
+```
+
+The model can therefore be expressed mathematically as follows:
+
+$$
+Abstract_{ij} \sim \operatorname{Bernoulli}(p_{ij})\\
+\operatorname{logit}(p_{ij}) = (\beta_0 + u_{0j}) + (\beta_1 + u_{1j})x_{ij}
+$$
+
+- $i$ indexes individual observations and $j$indexes participants.
+- $x_{ij}$ is 0 for taste and 1 for smell.
+- $u_{0j}$ and $u_{1j}$ are participant-level deviations in the intercept and slope, respectively.
+
+Participant-level intercept and slope deviations are assumed to follow a bivariate normal distribution centred at zero.
+
+### Model fitting
+
+We will fit a Bayesian multilevel logistic regression model with brms in R. The outcome is whether a response is classified as abstract or non-abstract, modelled with a Bernoulli family and a logit link. Abstract descriptions are coded as 1, while non-abstract descriptions are coded as 0. We include sensory domain (taste vs smell) as a population-level predictor, with taste as the reference level and smell compared against it. Since multiple observations were contributed by the same participants, we include group-level intercepts by participant to account for individual differences in the tendency to produce abstract descriptions. As sensory domain varies within most participants, we also include group-level slopes for sensory domain, allowing the effect of sensory domain to vary across participants. We fit the model with four chains and 2,000 iterations per chain, of which half are used for warm-up.
+
+```{r}
+#| label: COP-bm-rirs
+
+COP_bm_rirs <- brm(
+  abstract ~ domain + (1 + domain|consultant),
+  data = COP_clean,
+  family = bernoulli(link = "logit"),
+  cores = 4,
+  seed = 15243,
+  file = "data/cache/COP-bm-rirs"
+)
+```
+
+The convergence diagnostics suggest that the model converged successfully, with all reported $\hat{R}$ values ranging from 1.00 to 1.01 and sufficiently large bulk and tail effective sample sizes (ESS), all exceeding 400.
+
+```{r}
+#| label: COP-bm-summary
+
+summary(COP_bm_rirs, prob = 0.8)
+```
+
+### Model diagnostics
+
+Inspection of the posterior predictive check plot suggests good reconstruction of the empirical distribution of the data.
+
+```{r}
+#| label: fig-COP-pp-check
+
+pp_check(COP_bm_rirs, ndraws = 15)
+```
+
+We also perform posterior predictive checks to assess how well the model reproduces the observed data within each sensory domain. The grouped posterior predictive check shows close agreement between the observed and model-generated response counts in both sensory domains. These results suggest that the model adequately captures the distribution of abstract and non-abstract responses at both domains.
+
+```{r}
+#| label: fig-COP-pp-grouped
+#| fig-cap: "Posterior predictive check by sensory domain."
+
+pp_check(
+  COP_bm_rirs,
+  type = "bars_grouped",
+  group = "domain",
+  ndraws = 100
+)
+```
+
+The trace plots also show good mixing across the four chains, with no apparent systematic trends or prolonged sampling stagnation.
+
+```{r}
+#| label: fig-COP-trace
+mcmc_trace(
+  COP_bm_rirs,
+  regex_pars = "^b_|^sd_|^cor_"
+)
+```
+
+### Population-level posterior analysis
+
+#### Posterior distributions of coefficients
+
+In the population-level posterior analysis, we first extract the posterior draws from the fitted model, select the population-level coefficients (the intercept and the effect of sensory domain), and reshape the data into long format for subsequent visualisation and analysis.
+
+```{r}
+#| label: post-draws
+
+COP_bm_draws <- as_draws_df(COP_bm_rirs)
+
+COP_bm_draws_long <- COP_bm_draws |> 
+ select(b_Intercept, b_domainsmell) |>
+  pivot_longer(
+    everything(),
+    names_to = "coef")
+```
+
+
+@fig-post-coef shows density plots of the posterior draws of the model coefficients:
+
+- `b_Intercept`: Baseline log odds of producing abstract descriptions in the taste domain.
+- `b_domainsmell`: Difference in log odds of producing abstract descriptions between the smell and taste domains (smell minus taste).
+
+```{r}
+#| label: fig-post-coef
+#| fig-cap: "Density of the posterior draws of the model coefficients."
+
+COP_bm_draws_long |> 
+  mutate(coef = factor(coef, levels = c("b_Intercept", "b_domainsmell"))) |> 
+  ggplot(aes(value, coef)) +
+  stat_halfeye() +
+  labs(
+    x = "Log-odds"
+  )
+```
+
+@tbl-fixef reports summary statistics (mean, SD and 80% CrIs) of the posterior distributions of the population-level regression coefficients.
+
+```{r}
+#| label: tbl-fixef
+#| tbl-cap: "Summary of posterior distributions of population-level regression coefficients."
+
+fixef(COP_bm_rirs, probs = c(0.1, 0.9)) |>
+  round(2) |>
+  knitr::kable(
+    col.names = c("Mean", "SD", "l-80%", "u-80%")
+  )
+```
+
+The posterior mean of the intercept is 1.80 (SD = 0.18, 80% CrI \[1.57, 2.03\]), representing the baseline log odds of producing abstract descriptions in the taste domain. The estimated effect of sensory domain is −3.85 (SD = 0.23, 80% CrI \[−4.16, −3.56\]). The credible interval lies entirely below zero, providing strong posterior evidence that abstract descriptions are less likely to be produced in the smell domain than in the taste domain, with participant-level deviations set to zero.
+
+#### Expected probabilities 
+
+We calculate the expected probabilities of producing abstract descriptions in each sensory domain by transforming the posterior draws from the log-odds scale to the probability scale using plogis(), with participant-level deviations set to zero. We also reshape the data into long format for subsequent visualisation and analysis.
+
+```{r}
+#| label: COP-epred
+
+COP_epred <- COP_bm_draws |>
+  mutate(
+    taste_log = b_Intercept,
+    smell_log = b_Intercept + b_domainsmell,
+    taste_p = plogis(taste_log),
+    smell_p = plogis(smell_log),
+    taste_smell_dif = taste_p - smell_p
+  )
+
+COP_epred_long <- COP_epred |>
+  select(taste_p, smell_p) |>
+  pivot_longer(
+    everything(),
+    names_to = "domain",
+    values_to = "epred"
+  ) 
+```
+
+We then visualise their posterior distributions.
+
+@fig-epred shows density plots of the posterior draws of the expected value for the probability of producing abstract descriptions. The two distributions are clearly separated, with a considerably higher probability in the taste domain than in the smell domain. These predictions are obtained with participant-level deviations set to zero.
+
+```{r}
+#| label: fig-epred
+#| fig-cap: "Posterior distributions of the expected probability of abstract descriptions by sensory domain."
+
+COP_epred_long |>
+  ggplot(aes(epred, domain, fill = domain)) +
+  stat_halfeye() +
+  labs(
+    x = "Probability of abstract descriptions",
+    y = "Sensory domain"
+  ) +
+  theme(legend.position = "none")
+```
+@tbl-epred-cri reports the 80% CrIs of the expected probabilities of producing abstract descriptions in each sensory domain, with participant-level deviations set to zero.
+
+```{r}
+#| label: tbl-epred-cri
+#| tbl-cap: "80% credible intervals for the expected probabilities of abstract descriptions by sensory domain."
+
+quantile2(COP_epred$taste_p, probs = c(0.1, 0.9)) |>
+  round(2)
+quantile2(COP_epred$smell_p, probs = c(0.1, 0.9)) |>
+  round(2)
+```
+#### Probability difference
+
+```{r}
+#| label: fig-epred-diff
+#| fig-cap: "Posterior distribution of the difference in expected probabilities of producing abstract descriptions between taste and smell (taste minus smell), with 80% and 95% credible intervals."
+
+COP_epred |>
+  ggplot(aes(taste_smell_dif * 100))+
+  geom_vline(xintercept=0, linetype ="dashed") +
+  stat_halfeye(.width = c(0.8, 0.95)) +
+  labs(x = "Taste - Smell (percentage points)", y = "Relative posterior density")
+
+```
+
+@tbl-epred-diff-cri shows that, with 80% posterior probability, the probability of producing abstract descriptions is between 70.82 and 77.54 percentage points higher in the taste domain than in the smell domain, with participant-level deviations set to zero.
+
+```{r}
+#| label: tbl-epred-diff-cri
+#| tbl-cap: "80% credible intervals for the difference of expected probabilities of abstract descriptions by sensory domain."
+
+quantile2(
+COP_epred$taste_smell_dif * 100,
+probs=c(0.1, 0.9)) |> round(2)
+```
+
+### Participant-level posterior analysis
+
+This section mainly addresses the second research question: To what extent do participants vary in their baseline tendency to produce abstract descriptions and in the effect of sensory domain?
+
+We first report the multilevel hyperparameters. 
+The estimated standard deviations of the random intercepts (Mean = 1.78, SD = 0.20, 80% CrI [1.54, 2.03]) and random slopes (Mean = 2.34, SD = 0.23, 80% CrI [2.05, 2.65]) suggest great between-participant variation in both the baseline tendency to produce abstract descriptions in the taste domain and the effect of sensory domain on the log-odds scale.
+Furthermore, the negative correlation between random intercepts and slopes (Mean = −0.55, SD = 0.09, 80% CrI [−0.66, −0.43]) suggests that participants with a higher baseline tendency to produce abstract descriptions in the taste domain tend to exhibit a greater decrease in log odds from taste to smell.
+
+```{r}
+#|label: group-level-summary
+
+VarCorr(COP_bm_rirs, probs = c(0.1, 0.9))
+
+```
+
+We then visualise the posterior distributions of the group-level standard deviations to examine the extent of between-participant variation in baseline tendencies and sensory domain effects.
+
+@fig-group-sd shows the posterior distributions of the standard deviations of the random intercepts and slopes. Both distributions suggest considerable between-participant variation, with the estimated standard deviation of the random slopes being larger than that of the random intercepts.
+
+```{r}
+#| label: fig-group-sd
+#| fig-cap: "Posterior distributions of the participant-level standard deviations of random intercepts and slopes, with 80% and 95% credible intervals."
+
+COP_hyper_draws <- COP_bm_draws |>
+  as_tibble() |>
+  select(
+    sd_consultant__Intercept,
+    sd_consultant__domainsmell,
+    cor_consultant__Intercept__domainsmell
+  )
+
+COP_hyper_draws |>
+  select(
+    Intercept = sd_consultant__Intercept,
+    Slope = sd_consultant__domainsmell
+  ) |>
+  pivot_longer(
+    everything(),
+    names_to = "parameter"
+  ) |>
+  ggplot(aes(value, parameter)) +
+  stat_halfeye(.width = c(0.8, 0.95)) +
+  labs(
+    x = "Group-level standard deviation (log-odds)",
+    y = "Random effect"
+  )
+```
+
+#### Participant-level deviations
+
+We extract the posterior draws of the participant-level random intercepts and slopes to examine how individual participants deviate from the population-level coefficients.
+
+```{r}
+#|label: participant-draws
+
+COP_participant_draws <- COP_bm_rirs |>
+  gather_draws(r_consultant[consultant, term])
+```
+
+Given the large number of participants (241), we use caterpillar plots rather than density plots to avoid visual clutter and facilitate comparisons across participants. Each point represents the posterior mean of an individual deviation, with horizontal lines indicating the corresponding 80% CrIs. Participants are ordered by their posterior means separately for random intercepts and slopes.
+
+@fig-participant-effects shows considerable between-participant variation, with deviations distributed on both sides of zero. The random slopes exhibit a wider spread than the random intercepts, consistent with the estimated group-level standard deviations reported above. However, many credible intervals overlap with zero, indicating uncertainty about the direction of some individual deviations from the population-level coefficients.
+
+```{r}
+#| label: fig-participant-effects
+#| fig-cap: "Participant-level random intercepts and slopes with posterior means and 80% credible intervals."
+
+COP_participant_summary <- COP_participant_draws |>
+  group_by(consultant, term) |>
+  summarise(
+    mean = mean(.value),
+    lower = quantile(.value, 0.1),
+    upper = quantile(.value, 0.9),
+    .groups = "drop"
+  ) |>
+  group_by(term) |>
+  arrange(mean) |>
+  mutate(rank = row_number()) |>
+  ungroup()
+
+COP_participant_summary |>
+  ggplot(aes(mean, rank)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_segment(
+    aes(x = lower, xend = upper,
+        y = rank, yend = rank),
+    alpha = 0.4,
+    linewidth = 0.3
+  ) +
+  geom_point(size = 0.6) +
+  facet_wrap(~ term) +
+  labs(
+    x = "Participant-level deviation (log odds)",
+    y = "Participant rank"
+  ) +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+```
+
+
+#### Participant-specific probability differences
+
+Following the analysis of participant-level deviations on the log-odds scale, we examine how the effect of sensory domain varies across participants on the probability scale. To this end, we obtain participant-specific posterior expected probabilities for both sensory domains, incorporating both population-level effects and individual deviations.
+
+```{r}
+#| label: participant-epred
+
+COP_newdat <- expand_grid(
+  consultant = unique(COP_clean$consultant),
+  domain = factor(
+    levels(COP_clean$domain),
+    levels = levels(COP_clean$domain)
+  )
+)
+
+COP_participant_epred <- epred_draws(
+  COP_bm_rirs,
+  newdata = COP_newdat,
+  
+  re_formula = NULL
+)
+```
+
+For each posterior draw, we calculate the difference in expected probabilities between taste and smell for each participant. This enables us to examine individual variation in the magnitude and direction of the sensory domain effect on the probability scale.
+
+```{r}
+#| label: participant-epred-diff
+
+COP_participant_diff <- COP_participant_epred |>
+  ungroup() |>
+  select(consultant, .draw, domain, .epred) |>
+  pivot_wider(
+    id_cols = c(consultant, .draw),
+    names_from = domain,
+    values_from = .epred
+  ) |>
+  mutate(
+    taste_smell_dif = taste - smell
+  )
+```
+
+We summarise the posterior distribution of each participant-specific probability difference using its posterior mean and 80% CrI, capturing both the estimated domain effect and the associated uncertainty.
+
+```{r}
+#| label: participant-diff-summary
+
+COP_participant_diff_summary <- COP_participant_diff |>
+  group_by(consultant) |>
+  summarise(
+    estimate = mean(taste_smell_dif),
+    lower = quantile(taste_smell_dif, 0.1),
+    upper = quantile(taste_smell_dif, 0.9),
+    .groups = "drop"
+  )
+```
+
+@fig-participant-diff illustrates between-participant variation in the magnitude and direction of the sensory domain effect on the probability scale. The blue points represent participant-specific posterior mean probability differences (taste minus smell), with the horizontal lines indicating the corresponding 80% CrIs. Participants are ranked by their posterior mean differences. The vertical grey dashed line indicates no difference between the two sensory domains, while the orange dotted line represents the population-level posterior mean difference with participant-level deviations set to zero.
+
+```{r}
+#| label: fig-participant-diff
+#| fig-cap: "Participant-specific probability differences between taste and smell, with posterior means and 80% credible intervals."
+#| fig-height: 8
+#| fig-width: 7
+
+COP_participant_diff_summary |>
+  ggplot(aes(
+    x = estimate * 100,
+    y = reorder(consultant, estimate)
+  )) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    colour = "grey40"
+  ) +
+  geom_vline(
+    xintercept = mean(COP_epred$taste_smell_dif) * 100,
+    linetype = "dotted",
+    colour = "darkorange",
+    linewidth = 0.9
+  ) +
+  geom_linerange(
+    aes(xmin = lower * 100, xmax = upper * 100),
+    colour = "steelblue",
+    alpha = 0.3,
+    linewidth = 0.4
+  ) +
+  geom_point(
+    colour = "steelblue4",
+    size = 1.2,
+    alpha = 0.5
+  ) +
+  labs(
+    x = "Taste - Smell (percentage points)",
+    y = "Participants (ordered by posterior mean)"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+```
+
+We further calculate the average probability difference across participants for each posterior draw, assigning equal weight to each participant. This allows us to estimate the average sensory domain effect while accounting for participant-level variation.
+
+```{r}
+COP_participant_avg <- COP_participant_diff |>
+  group_by(.draw) |>
+  summarise(
+    taste_p = mean(taste),
+    smell_p = mean(smell),
+    taste_smell_dif = mean(taste_smell_dif),
+    .groups = "drop"
+  )
+```
+
+```{r}
+COP_participant_avg |>
+  summarise(
+    mean = mean(taste_smell_dif) * 100,
+    lower = quantile(taste_smell_dif, 0.1) * 100,
+    upper = quantile(taste_smell_dif, 0.9) * 100
+  )
+```
+
+The participant-averaged probability difference has a posterior mean of 55.22 percentage points (80% CrI [53.28, 57.16]). This estimate is considerably smaller than the probability difference obtained with participant-level deviations set to zero, but closely resembles the observed proportion difference of 55.2 percentage points. This highlights the distinction between zero-deviation predictions and predictions averaged across participants on the probability scale.
+
+## Discussion
+
+Research hypotheses (repeated from above):
+
+- H1: The probability of producing abstract descriptions is higher in the taste domain than in the smell domain.
+- H2: Participants vary in their baseline tendency to produce abstract descriptions in the taste domain, and the effect of sensory domain on the probability of producing abstract descriptions varies across participants.
+
+The results of our reanalysis are generally consistent with our research hypotheses and the broader findings of Majid et al. (2018), suggesting that linguistic strategies for describing sensory experiences differ across sensory domains.
+
+Regarding H1, both the descriptive statistics and regression results indicate a clear difference in the linguistic strategies used to describe taste and smell. Abstract descriptions are predominant in the taste domain, whereas source-based descriptions are more common in the smell domain. With participant-level deviations set to zero, the expected probability of producing abstract descriptions is considerably higher for taste (80% CrI [0.83, 0.88]) than for smell (80% CrI [0.09, 0.14]), with a difference of [70.82, 77.54] percentage points (80% CrI). 
+
+However, the participant-averaged probability difference (55.22 percentage points, 80% CrI [53.28, 57.16]) is considerably smaller than that estimated with participant-level deviations set to zero, but closely resembles the observed proportion difference (55.2 percentage points). While both model-based estimates support H1, this discrepancy highlights the importance of distinguishing between zero-deviation and participant-averaged predictions when interpreting effect sizes in multilevel logistic regression.
+
+As far as H2 is concerned, our results indicate considerable between-participant variation in both baseline tendencies and sensory domain effects. The estimated standard deviation of the random slopes (2.34, 80% CrI [2.05, 2.65]) is larger than that of the random intercepts (1.78, 80% CrI [1.54, 2.03]), suggesting greater variation in domain effects than in baseline tendencies on the log-odds scale. Furthermore, the negative correlation between random intercepts and slopes (−0.55, 80% CrI [−0.66, −0.43]) suggests that participants with a greater tendency to produce abstract descriptions for taste tend to exhibit a greater decrease in log odds from taste to smell.
+
+Both participant-level deviations and participant-specific probability differences reveal considerable individual variation. Nevertheless, many of the corresponding CrIs are relatively wide, indicating uncertainty about the magnitude and direction of individual deviations and domain effects. Overall, these findings support H2 and suggest that the population-level pattern does not apply uniformly across participants.
+
+Several limitations of our reanalysis should be acknowledged. First, the unequal numbers of stimuli (5 for taste and 12 for smell) contributed to a substantial imbalance in the total number of valid observations between the two domains (1,077 for taste and 2,400 for smell). Although the multilevel model accommodates unbalanced data, differences in the amount of available information may affect the precision of individual estimates. Moreover, 57 participants contributed valid observations in only one domain, meaning that their estimated domain effects partly rely on model-based inference and partial pooling.
+
+Second, the model does not explicitly account for language-level or stimulus-level effects. Some of the estimated between-participant variation may therefore reflect underlying cross-linguistic differences, while stimulus-specific variation remains unaccounted for. These limitations restrict the generalisability of our findings beyond the languages and stimuli investigated.
+
+Third, sampling variability remains an inherent source of uncertainty, particularly given the limited number of observations available for each participant. Although Bayesian multilevel modelling quantifies uncertainty under the fitted model, the estimated effects may vary across different samples of participants and stimuli.
+
+Future research could address these limitations through more balanced sampling designs and the incorporation of language-level and stimulus-level effects, allowing for a more comprehensive understanding of individual and cross-linguistic variation in sensory descriptions.
+
+
+**References**
+
+Bürkner, P.-C. (2017). brms: An R Package for Bayesian Multilevel Models Using Stan. *Journal of Statistical Software 80* (1): 1–28. https://doi.org/10.18637/jss.v080.i01.
+
+Coretta, S. (2024, May 17). *STeW - Including random effects in Bayesian Linear models with brm()* [Video]. [Media Hopper Create](https://media.ed.ac.uk/media/STeW+-+Including+random+effects+in+Bayesian+Linear+models+with+brm%28%29/1_5tz3sfdl).
+
+Majid, A., et al. (2018). Differential coding of perception in the world’s languages. *Proceedings of the National Academy of Sciences, USA, 115*, 11369-11376. https://doi.org/10.1073/pnas.1720419115
+
+R Core Team. 2026. R: A Language and Environment for Statistical Computing. R Foundation for Statistical Computing. https://doi.org/10.32614/R.manuals.
+
+https://github.com/uoelel/brm-group
